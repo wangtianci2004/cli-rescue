@@ -2,17 +2,17 @@
 'use strict';
 
 /**
- * claude-rescue — 查看并接管 Claude Code 会话的终端小工具。
+ * codex-rescue — 查看并接管 Codex 会话的终端小工具。
  *
  * 跨平台(macOS / Windows / Linux),零依赖。
  *
- * 会话状态文件位于  <config>/sessions/<pid>.json,其中 <config> 为:
- *   - $CLAUDE_CONFIG_DIR        若设置了该环境变量
- *   - ~/.claude                 否则
+ * 会话记录文件位于  <config>/sessions/YYYY/MM/DD/*.jsonl,其中 <config> 为:
+ *   - $CODEX_HOME        若设置了该环境变量
+ *   - ~/.codex           否则
  * os.homedir() 在 Windows 解析为 %USERPROFILE%,在 macOS/Linux 解析为 $HOME,
  * 因此同一份代码在各平台都能找到目录。
  *
- * 注意:该目录只包含"正在运行"的会话,会话退出后文件即被清除。
+ * 注意:Codex 会保留历史会话,因此这里展示最近会话并标出疑似活跃会话。
  */
 
 const fs = require('fs');
@@ -34,9 +34,9 @@ function expandHome(p) {
 }
 
 function getConfigDir() {
-  const env = process.env.CLAUDE_CONFIG_DIR;
+  const env = process.env.CODEX_HOME;
   if (env && env.trim()) return expandHome(env.trim());
-  return path.join(os.homedir(), '.claude');
+  return path.join(os.homedir(), '.codex');
 }
 
 function getSessionsDir() {
@@ -44,71 +44,152 @@ function getSessionsDir() {
 }
 
 /* ================================================================== *
- * Process liveness — process.kill(pid, 0) just probes existence.
- * ================================================================== */
-
-function isAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!e && e.code === 'EPERM';
-  }
-}
-
-/* ================================================================== *
  * Load + sort sessions
  * ================================================================== */
 
-function loadSessions(dir) {
-  let entries;
+const SESSION_ID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const ACTIVE_RECENT_MS = 10 * 60 * 1000;
+
+function readHeadLines(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
   try {
-    entries = fs.readdirSync(dir);
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, 0);
+    return buf.toString('utf8').split('\n').filter((l) => l.trim());
+  } finally { fs.closeSync(fd); }
+}
+
+function walkJsonl(dir, out) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walkJsonl(p, out);
+    else if (e.isFile() && e.name.toLowerCase().endsWith('.jsonl')) out.push(p);
+  }
+  return out;
+}
+
+function loadSessionIndex(configDir) {
+  const m = new Map();
+  const file = path.join(configDir, 'session_index.jsonl');
+  let lines;
+  try { lines = fs.readFileSync(file, 'utf8').split('\n'); } catch { return m; }
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    if (o && typeof o.id === 'string') m.set(o.id, o);
+  }
+  return m;
+}
+
+function textFromContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((x) => {
+    if (!x) return '';
+    if (typeof x === 'string') return x;
+    return typeof x.text === 'string' ? x.text : '';
+  }).filter(Boolean).join(' ');
+}
+
+function inferNameFromTranscript(file) {
+  let lines;
+  try { lines = readHeadLines(file, 262144); } catch { return null; }
+  for (const line of lines) {
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    const p = o && o.payload;
+    if (!p || p.type !== 'message' || p.role !== 'user') continue;
+    const text = textFromContent(p.content).replace(/<environment_context>[\s\S]*?<\/environment_context>/g, '').trim();
+    if (!text || /^# AGENTS\.md instructions\b/.test(text) || /^<skill>/i.test(text) || /^<turn_aborted>/i.test(text) || /^<codex_internal_context\b/i.test(text)) continue;
+    if (text) return text.split('\n')[0].trim().slice(0, 80);
+  }
+  return null;
+}
+
+function parseSessionMeta(file) {
+  let meta = null;
+  let parseError = null;
+  let lines = [];
+  try { lines = readHeadLines(file, 262144); } catch (e) { parseError = e.message; }
+  for (const line of lines) {
+    let o;
+    try { o = JSON.parse(line); } catch (e) { parseError = parseError || e.message; continue; }
+    if (o && o.type === 'session_meta' && o.payload) { meta = o.payload; break; }
+  }
+  if (!meta) {
+    const m = path.basename(file).match(SESSION_ID_RE);
+    meta = { id: m ? m[0] : null };
+  }
+  return { meta, parseError };
+}
+
+function listLiveCodexProcesses() {
+  if (process.platform === 'win32') return [];
+  const r = spawnSync('ps', ['eww', '-axo', 'pid=,command='], { encoding: 'utf8' });
+  if (r.error || !r.stdout) return [];
+  const out = [];
+  for (const line of r.stdout.split('\n')) {
+    if (!/\bcodex\b/.test(line)) continue;
+    if (/codex-rescue|codex-sessions\.js|rg\b|ps eww/.test(line)) continue;
+    const pid = parseInt(line.trim(), 10);
+    if (!Number.isFinite(pid)) continue;
+    const cwdMatch = line.match(/\bPWD=([^\s]+)/);
+    out.push({ pid, cwd: cwdMatch ? cwdMatch[1] : null });
+  }
+  return out;
+}
+
+function loadSessions(dir) {
+  let stat;
+  try {
+    stat = fs.statSync(dir);
+    if (!stat.isDirectory()) return { sessions: [], missing: true };
   } catch (e) {
     if (e.code === 'ENOENT') return { sessions: [], missing: true };
     throw e;
   }
 
+  const configDir = path.dirname(path.resolve(expandHome(dir)));
+  const index = loadSessionIndex(configDir);
+  const live = listLiveCodexProcesses();
+  const liveCwds = new Map();
+  for (const p of live) if (p.cwd && !liveCwds.has(p.cwd)) liveCwds.set(p.cwd, p.pid);
+  const currentId = process.env.CODEX_THREAD_ID || null;
+
   const sessions = [];
-  for (const fname of entries) {
-    if (!fname.toLowerCase().endsWith('.json')) continue;
-    const filePath = path.join(dir, fname);
-
-    let stat;
-    try { stat = fs.statSync(filePath); } catch { continue; }
-    if (!stat.isFile()) continue;
-
-    let data = {};
-    let parseError = null;
-    try {
-      data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      if (data === null || typeof data !== 'object') { data = {}; parseError = 'not an object'; }
-    } catch (e) {
-      parseError = e.message;
-    }
-
-    let pid = Number.isInteger(data.pid) ? data.pid : parseInt(path.basename(fname, '.json'), 10);
-    if (!Number.isFinite(pid)) pid = null;
+  for (const filePath of walkJsonl(dir, [])) {
+    let st;
+    try { st = fs.statSync(filePath); } catch { continue; }
+    const { meta, parseError } = parseSessionMeta(filePath);
+    const sessionId = typeof meta.id === 'string' ? meta.id : null;
+    const idx = sessionId ? index.get(sessionId) : null;
+    const cwd = typeof meta.cwd === 'string' ? meta.cwd : null;
+    const updatedAt = idx && idx.updated_at ? Date.parse(idx.updated_at) : st.mtimeMs;
+    const startedAt = meta.timestamp ? Date.parse(meta.timestamp) : null;
+    const isCurrent = !!currentId && currentId === sessionId;
+    const livePid = cwd ? liveCwds.get(cwd) : null;
+    const alive = isCurrent || (!!livePid && updatedAt && Date.now() - updatedAt <= ACTIVE_RECENT_MS);
 
     sessions.push({
-      file: fname,
+      file: path.relative(dir, filePath),
       filePath,
-      pid,
-      sessionId: typeof data.sessionId === 'string' ? data.sessionId : null,
-      name: typeof data.name === 'string' ? data.name : null,
-      cwd: typeof data.cwd === 'string' ? data.cwd : null,
-      status: typeof data.status === 'string' ? data.status : null,
-      kind: typeof data.kind === 'string' ? data.kind : null,
-      version: typeof data.version === 'string' ? data.version : null,
-      startedAt: typeof data.startedAt === 'number' ? data.startedAt : null,
-      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : stat.mtimeMs,
+      pid: livePid || null,
+      sessionId,
+      name: idx && idx.thread_name ? idx.thread_name : inferNameFromTranscript(filePath),
+      cwd,
+      status: alive ? 'active' : 'history',
+      kind: meta.originator || meta.source || null,
+      version: meta.cli_version || null,
+      startedAt: Number.isFinite(startedAt) ? startedAt : null,
+      updatedAt: Number.isFinite(updatedAt) ? updatedAt : st.mtimeMs,
       parseError,
-      alive: false,
+      alive,
     });
   }
 
-  for (const s of sessions) s.alive = s.pid != null && isAlive(s.pid);
   return { sessions, missing: false };
 }
 
@@ -126,28 +207,10 @@ function sortSessions(list, mode) {
 
 /* ================================================================== *
  * 异常检测
- *   读取会话的 transcript(projects/<编码cwd>/<sessionId>.jsonl)末尾,
- *   判断会话是否卡在错误上。目前识别: 最后一条 assistant 消息是 API 错误
- *   (isApiErrorMessage:true),例如 "API Error: 524 ... timeout"。
+ *   读取 Codex jsonl 尾部,判断会话是否卡在 API 重试、错误或无响应上。
  * ================================================================== */
 
 const _abnormalCache = new Map(); // transcript 路径 -> { mtimeMs, size, result }
-
-// 定位某个会话的 transcript 文件。先按 cwd 推导路径(最快),失败再遍历兜底。
-function findTranscript(sessionId, cwd, projectsDir) {
-  if (!sessionId) return null;
-  if (cwd) {
-    const guess = path.join(projectsDir, cwd.replace(/\//g, '-'), sessionId + '.jsonl');
-    try { if (fs.statSync(guess).isFile()) return guess; } catch { /* fall through */ }
-  }
-  let dirs;
-  try { dirs = fs.readdirSync(projectsDir); } catch { return null; }
-  for (const d of dirs) {
-    const p = path.join(projectsDir, d, sessionId + '.jsonl');
-    try { if (fs.statSync(p).isFile()) return p; } catch { /* ignore */ }
-  }
-  return null;
-}
 
 // 读取文件末尾最多 maxBytes 字节,返回完整的行(丢弃被截断的首行)。
 function readTailLines(file, maxBytes) {
@@ -163,12 +226,7 @@ function readTailLines(file, maxBytes) {
   } finally { fs.closeSync(fd); }
 }
 
-// 会话异常分三种(kind): 'retrying'(正在 API 重试) / 'error'(已报错) / 'slow'(进程活着但长时间无响应)。
-// 下面这些是非对话的元数据记录,判断"最后一条 / 最近几条实质记录"时要先跳过它们。
-const META_TYPES = new Set([
-  'mode', 'permission-mode', 'file-history-snapshot', 'attachment',
-  'ai-title', 'last-prompt', 'custom-title', 'agent-name',
-]);
+// 会话异常分三种(kind): 'retrying'(正在 API 重试) / 'error'(已报错) / 'slow'(活跃但长时间无响应)。
 const SLOW_MS = 5 * 60 * 1000; // 进程活着、但记录文件超过这个时长没更新 -> 无响应
 
 // kind -> 状态列短标签(<= 3 个汉字,放得进 6 格宽的状态列)。
@@ -178,55 +236,61 @@ function abnormalLabel(kind) {
       : kind === 'slow' ? '无响应' : '';
 }
 
-// 由一条 system/api_error 记录拼出重试原因,如 "重试 3/10 · 520"。
-function retryReason(o) {
-  let s = '重试';
-  if (o.retryAttempt != null && o.maxRetries != null) s += ' ' + o.retryAttempt + '/' + o.maxRetries;
-  const status = o.error && o.error.status;
-  if (status) s += ' · ' + status;
-  return s;
+function payloadText(o) {
+  const p = o && o.payload;
+  if (!p) return '';
+  const chunks = [];
+  for (const k of ['message', 'text', 'output', 'error']) {
+    if (typeof p[k] === 'string') chunks.push(p[k]);
+  }
+  if (Array.isArray(p.content)) chunks.push(textFromContent(p.content));
+  if (p.info && typeof p.info === 'object') chunks.push(JSON.stringify(p.info));
+  return chunks.join('\n');
 }
 
-// 由一条 assistant API 错误消息拼出原因,如 "524 · Error 524: A timeout occurred"。
-function errorReason(o) {
-  const status = o.apiErrorStatus || '';
-  let title = '';
-  const c = o.message && o.message.content;
-  if (Array.isArray(c)) {
-    const b = c.find((x) => x && x.type === 'text' && x.text);
-    if (b) {
-      const m = b.text.match(/"title"\s*:\s*"([^"]+)"/);
-      title = m ? m[1] : b.text.split('\n')[0].replace(/^API Error:\s*/i, '').trim().slice(0, 60);
-    }
-  }
-  return [status, title].filter(Boolean).join(' · ') || 'API 错误';
+function compactReason(text, fallback) {
+  text = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!text) return fallback;
+  return text.slice(0, 80);
+}
+
+function isUserAuthoredRecord(o) {
+  const p = o && o.payload;
+  return !!p && (p.role === 'user' || p.type === 'user_message');
 }
 
 // 只看 transcript 内容能判定的两种状态(retrying / error);
 // 'slow' 依赖实时时间,在 annotateSessions 里叠加,不进缓存。
 function detectAbnormalUncached(file) {
   let lines;
-  try { lines = readTailLines(file, 262144); } catch { return { kind: 'ok', reason: null }; }
-  // 解析并滤掉非对话的元数据记录,只留实质记录(user / assistant / system 等)。
-  const essential = [];
+  try { lines = readTailLines(file, 524288); } catch { return { kind: 'ok', reason: null }; }
+  const records = [];
   for (const l of lines) {
     let o; try { o = JSON.parse(l); } catch { continue; }
-    if (!o || !o.type || META_TYPES.has(o.type)) continue;
-    essential.push(o);
+    if (o && o.payload) records.push(o);
   }
-  if (!essential.length) return { kind: 'ok', reason: null };
-  // 1) 最后一条实质记录是 system/api_error -> 正在重试。
-  const last = essential[essential.length - 1];
-  if (last.type === 'system' && last.subtype === 'api_error') {
-    return { kind: 'retrying', reason: retryReason(last) };
-  }
-  // 2) 最近 3 条实质记录里有 assistant 的 API 错误消息 -> 已报错
-  //    (错误消息后面常跟着 turn_duration / user 等,所以不只看最后一条)。
-  for (const o of essential.slice(-3)) {
-    if (o.type === 'assistant' && o.isApiErrorMessage === true) {
-      return { kind: 'error', reason: errorReason(o) };
+  if (!records.length) return { kind: 'ok', reason: null };
+
+  for (const o of records.slice(-12).reverse()) {
+    if (isUserAuthoredRecord(o)) continue;
+    const text = payloadText(o);
+    const lower = text.toLowerCase();
+    if (!lower) continue;
+    if (/retry|rate limit|429|too many requests|temporarily unavailable|overloaded/.test(lower)) {
+      return { kind: 'retrying', reason: compactReason(text, 'API 重试') };
     }
   }
+
+  for (const o of records.slice(-8).reverse()) {
+    if (isUserAuthoredRecord(o)) continue;
+    const p = o.payload || {};
+    const text = payloadText(o);
+    const lower = text.toLowerCase();
+    if (p.type === 'error' || /api error|mcp startup incomplete|failed|failure|exception|panic|error:/.test(lower)) {
+      return { kind: 'error', reason: compactReason(text, '错误') };
+    }
+  }
+
   return { kind: 'ok', reason: null };
 }
 
@@ -245,10 +309,9 @@ function detectAbnormal(file) {
 //   s.abnormal       兼容旧用法的布尔(= kind !== 'ok')
 //   s.abnormalReason 详情文案(重试次数 / 状态码 / 无响应时长等)
 function annotateSessions(sessions, sessionsDir) {
-  const projectsDir = path.join(path.dirname(sessionsDir), 'projects');
   const now = Date.now();
   for (const s of sessions) {
-    s.transcript = findTranscript(s.sessionId, s.cwd, projectsDir);
+    s.transcript = s.filePath;
     let r = s.transcript ? detectAbnormal(s.transcript) : { kind: 'ok', reason: null };
     // 时间维度(实时,不进缓存): 内容正常、但进程活着且记录文件长时间没更新 -> 无响应。
     if (r.kind === 'ok' && s.alive && s.updatedAt && (now - s.updatedAt > SLOW_MS)) {
@@ -262,50 +325,125 @@ function annotateSessions(sessions, sessionsDir) {
 }
 
 /* ================================================================== *
- * 接管会话: 在会话目录下打开终端,启动一个全新的 Claude(不带 --resume)并发送指令
+ * 接管会话: 在会话目录下打开终端(macOS 默认 iTerm2),启动一个全新的 Codex 并发送指令
  * ================================================================== */
 
 // 接管时发给新起会话的指令(用户指定的话术)。
 function resumePrompt(sessionId) {
-  return `sessionId为${sessionId}的任务卡住了，你帮我看看任务进度现在到哪里了，下一步我该做什么，请你继续执行任务。`;
+  return `sessionId为${sessionId}的 Codex 任务卡住了，请你在 CODEX_HOME 下查找这个 session 的 jsonl，看看任务进度现在到哪里了，下一步我该做什么，并继续执行任务。`;
 }
 
 function shellSingleQuote(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
 function appleStringLiteral(s) { return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'; }
 function psSingleQuote(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
 
+function commandIsUsable(file) {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return false;
+    if (process.platform !== 'win32') fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCommand(cmd) {
+  cmd = expandHome(String(cmd || '').trim());
+  if (!cmd) return null;
+
+  if (cmd.includes('/') || cmd.includes('\\')) return cmd;
+
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const exts = process.platform === 'win32'
+    ? String(process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : [''];
+
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const file = path.join(dir, cmd + ext);
+      if (commandIsUsable(file)) return file;
+    }
+  }
+
+  return cmd;
+}
+
+function getCodexCommand() {
+  return resolveCommand(process.env.CODEX_BIN || process.env.CODEX_PATH || 'codex') || 'codex';
+}
+
+function configDirFromSessionsDir(sessionsDir) {
+  return path.dirname(path.resolve(expandHome(sessionsDir || getSessionsDir())));
+}
+
+function withLaunchDefaults(opts) {
+  const out = Object.assign({}, opts || {});
+  out.configDir = path.resolve(expandHome(out.configDir || getConfigDir()));
+  out.codexCommand = resolveCommand(out.codexCommand || getCodexCommand()) || 'codex';
+  return out;
+}
+
 // 接管时可选的命令行开关:
-//   opts.skipPermissions -> 拼接 --dangerously-skip-permissions
-//   opts.name            -> 拼接 --name <名字>
+//   opts.bypassSandbox -> 拼接 --dangerously-bypass-approvals-and-sandbox
+//   opts.search        -> 拼接 --search
 // 开关放在 prompt 之前,符合 CLI 习惯。返回带尾随空格的片段(无开关时为空串)。
 function resumeFlagsPosix(opts) {
   const f = [];
-  if (opts && opts.skipPermissions) f.push('--dangerously-skip-permissions');
-  if (opts && opts.name) f.push('--name ' + shellSingleQuote(opts.name));
+  if (opts && opts.bypassSandbox) f.push('--dangerously-bypass-approvals-and-sandbox');
+  if (opts && opts.search) f.push('--search');
   return f.length ? f.join(' ') + ' ' : '';
 }
 function resumeFlagsWin(opts) {
   const f = [];
-  if (opts && opts.skipPermissions) f.push('--dangerously-skip-permissions');
-  if (opts && opts.name) f.push('--name ' + psSingleQuote(opts.name));
+  if (opts && opts.bypassSandbox) f.push('--dangerously-bypass-approvals-and-sandbox');
+  if (opts && opts.search) f.push('--search');
   return f.length ? f.join(' ') + ' ' : '';
 }
 
-// 给用户看 / 复制到剪贴板的完整命令(启动新的 Claude,不带 --resume)。
-function humanResumeCommand(sessionId, opts) {
-  return `claude ${resumeFlagsPosix(opts)}${shellSingleQuote(resumePrompt(sessionId))}`;
+function codexInvocationPosix(prompt, opts) {
+  opts = withLaunchDefaults(opts);
+  return `env CODEX_HOME=${shellSingleQuote(opts.configDir)} ${shellSingleQuote(opts.codexCommand)} ` +
+    `${resumeFlagsPosix(opts)}${shellSingleQuote(prompt)}`;
 }
 
-// 构造"在 cwd 下开终端并启动 Claude(prompt 里带上卡住的 sessionId)"的进程命令。
-// 注意: 是 `claude '<prompt>'` 启动新会话,不带 --resume。
+function codexInvocationWin(prompt, opts) {
+  opts = withLaunchDefaults(opts);
+  return `$env:CODEX_HOME = ${psSingleQuote(opts.configDir)}; ` +
+    `& ${psSingleQuote(opts.codexCommand)} ${resumeFlagsWin(opts)}${psSingleQuote(prompt)}`;
+}
+
+// 给用户看 / 复制到剪贴板的完整命令(启动新的 Codex,不带 resume)。
+function humanResumeCommand(sessionId, opts) {
+  opts = withLaunchDefaults(opts);
+  const prefix = opts.cwd ? `cd ${shellSingleQuote(opts.cwd)} && ` : '';
+  return prefix + codexInvocationPosix(resumePrompt(sessionId), opts);
+}
+
+// 构造"在 cwd 下开终端并启动 Codex(prompt 里带上卡住的 sessionId)"的进程命令。
+// 注意: 是 `codex '<prompt>'` 启动新会话,不带 resume。
 function buildResumeCommand(platform, cwd, sessionId, prompt, opts) {
+  opts = withLaunchDefaults(opts);
   if (platform === 'win32') {
-    const ps = `Set-Location -LiteralPath ${psSingleQuote(cwd)}; claude ${resumeFlagsWin(opts)}${psSingleQuote(prompt)}`;
-    return { cmd: 'cmd', args: ['/c', 'start', 'claude-rescue', 'powershell', '-NoExit', '-Command', ps] };
+    const ps = `Set-Location -LiteralPath ${psSingleQuote(cwd)}; ${codexInvocationWin(prompt, opts)}`;
+    return { cmd: 'cmd', args: ['/c', 'start', 'codex-rescue', 'powershell', '-NoExit', '-Command', ps] };
   }
-  const inner = `cd ${shellSingleQuote(cwd)} && claude ${resumeFlagsPosix(opts)}${shellSingleQuote(prompt)}`;
+  const inner = `cd ${shellSingleQuote(cwd)} && ${codexInvocationPosix(prompt, opts)}`;
   if (platform === 'darwin') {
-    const as = `tell application "Terminal"\nactivate\ndo script ${appleStringLiteral(inner)}\nend tell`;
+    const as =
+      `tell application "iTerm2"\n` +
+      `activate\n` +
+      `if (count of windows) = 0 then\n` +
+      `create window with default profile\n` +
+      `else\n` +
+      `tell current window\n` +
+      `create tab with default profile\n` +
+      `end tell\n` +
+      `end if\n` +
+      `tell current session of current window\n` +
+      `write text ${appleStringLiteral(inner)}\n` +
+      `end tell\n` +
+      `end tell`;
     return { cmd: 'osascript', args: ['-e', as] };
   }
   return { cmd: 'x-terminal-emulator', args: ['-e', 'bash', '-c', `${inner}; exec $SHELL`] };
@@ -360,7 +498,10 @@ function sortLabel(mode) {
 }
 
 function statusLabel(s) {
-  return s === 'busy' ? '忙碌' : s === 'idle' ? '空闲' : (s || '—');
+  return s === 'active' ? '活跃'
+    : s === 'history' ? '历史'
+      : s === 'busy' ? '忙碌'
+        : s === 'idle' ? '空闲' : (s || '—');
 }
 
 // Display width: count CJK / fullwidth glyphs as 2 columns.
@@ -479,7 +620,7 @@ function printPlain(sessions, opts) {
     const id = s.sessionId ? cell(s.sessionId, wId, C.cyan) : cell('—', wId, C.dim);
     const stat = s.abnormal
       ? cell(abnormalLabel(s.abnormalKind), wStat, s.abnormalKind === 'error' ? C.red : C.yellow)
-      : s.status ? cell(statusLabel(s.status), wStat, s.status === 'busy' ? C.yellow : null)
+      : s.status ? cell(statusLabel(s.status), wStat, s.status === 'active' ? C.green : null)
         : cell('—', wStat, C.dim);
     const time = cell(relTime(s.updatedAt), wTime, C.dim);
     const cwd = s.cwd || C.dim('—');
@@ -552,7 +693,7 @@ class App {
     this.mode = 'list';       // list | detail | search | resume
     this.message = '';
     this.search = '';
-    this.resume = null;       // 接管向导状态: { s, where, step, skipPermissions, name }
+    this.resume = null;       // 接管向导状态: { s, where, step, bypassSandbox, search }
     this.resumeAfter = 'list';// 接管完成 / 取消后返回的视图
     this.autoRefresh = true;  // 定时重读会话目录
     this.refreshMs = 2000;
@@ -618,8 +759,8 @@ class App {
     catch { this.message = '复制失败(系统没有可用的剪贴板命令)'; }
   }
 
-  // 接管: 在会话目录下打开终端,启动一个新的 Claude 处理卡住的会话。
-  // 多步向导: 确认 -> 是否跳过权限 -> 是否命名 -> (输入名字) -> 执行。
+  // 接管: 在会话目录下打开终端(macOS 默认 iTerm2),启动一个新的 Codex 处理卡住的会话。
+  // 多步向导: 确认 -> 是否绕过审批/沙箱 -> 是否开启搜索 -> 执行。
   startResume() {
     const s = this.current();
     if (!s || !s.sessionId) { this.message = '当前会话没有 sessionId,无法接管'; return; }
@@ -627,9 +768,9 @@ class App {
     this.resume = {
       s,
       where: s.cwd || '(未知目录)',
-      step: 'confirm',                     // confirm | skipPerm | askName | inputName
-      skipPermissions: false,
-      name: '',
+      step: 'confirm',                     // confirm | bypass | search
+      bypassSandbox: false,
+      search: false,
     };
     this.mode = 'resume';
     this.message = '';
@@ -644,21 +785,16 @@ class App {
 
     switch (f.step) {
       case 'confirm':                      // 仅 y 继续,其它键取消(与原确认行为一致)
-        if (c === 'y' || c === 'Y') f.step = 'skipPerm';
+        if (c === 'y' || c === 'Y') f.step = 'bypass';
         else this.cancelResume();
         break;
-      case 'skipPerm':                     // 是否 --dangerously-skip-permissions,默认否
-        if (c === 'y' || c === 'Y') { f.skipPermissions = true; f.step = 'askName'; }
-        else if (c === 'n' || c === 'N' || k.name === 'enter') { f.skipPermissions = false; f.step = 'askName'; }
+      case 'bypass':                       // 是否 --dangerously-bypass-approvals-and-sandbox,默认否
+        if (c === 'y' || c === 'Y') { f.bypassSandbox = true; f.step = 'search'; }
+        else if (c === 'n' || c === 'N' || k.name === 'enter') { f.bypassSandbox = false; f.step = 'search'; }
         break;
-      case 'askName':                      // 是否命名(--name),默认否
-        if (c === 'y' || c === 'Y') f.step = 'inputName';
-        else if (c === 'n' || c === 'N' || k.name === 'enter') { f.name = ''; this.finishResume(); }
-        break;
-      case 'inputName':                    // 输入名字,enter 确定(空名字视为不命名)
-        if (k.name === 'enter') this.finishResume();
-        else if (k.name === 'backspace') f.name = [...f.name].slice(0, -1).join('');
-        else if (k.name === 'char') f.name += c.replace(/[\r\n]/g, '');
+      case 'search':                       // 是否 --search,默认否
+        if (c === 'y' || c === 'Y') { f.search = true; this.finishResume(); }
+        else if (c === 'n' || c === 'N' || k.name === 'enter') { f.search = false; this.finishResume(); }
         break;
     }
   }
@@ -673,22 +809,27 @@ class App {
     const f = this.resume;
     this.mode = this.resumeAfter || 'list';
     this.resume = null;
-    if (f) this.launchResume(f.s, { skipPermissions: f.skipPermissions, name: f.name.trim() });
+    if (f) this.launchResume(f.s, { bypassSandbox: f.bypassSandbox, search: f.search });
   }
 
   launchResume(s, opts) {
     opts = opts || {};
     const cwd = s.cwd || process.env.HOME || '.';
+    const launchOpts = Object.assign({}, opts, {
+      cwd,
+      configDir: configDirFromSessionsDir(this.dir),
+      codexCommand: getCodexCommand(),
+    });
     let opened = false;
-    try { opened = openTerminalAndRun(cwd, s.sessionId, resumePrompt(s.sessionId), opts); } catch { opened = false; }
+    try { opened = openTerminalAndRun(cwd, s.sessionId, resumePrompt(s.sessionId), launchOpts); } catch { opened = false; }
     let copied = false;
-    try { copied = copyText(humanResumeCommand(s.sessionId, opts)); } catch { copied = false; }
+    try { copied = copyText(humanResumeCommand(s.sessionId, launchOpts)); } catch { copied = false; }
     const extra = [];
-    if (opts.skipPermissions) extra.push('跳过权限');
-    if (opts.name) extra.push('名字:' + opts.name);
+    if (opts.bypassSandbox) extra.push('绕过审批/沙箱');
+    if (opts.search) extra.push('搜索');
     const suffix = extra.length ? ' [' + extra.join(' · ') + ']' : '';
     this.message = opened
-      ? ('已打开终端,启动 Claude 处理会话 ' + s.sessionId.slice(0, 8) + suffix + (copied ? ' (命令已复制)' : ''))
+      ? ('已打开' + (process.platform === 'darwin' ? ' iTerm2' : '终端') + ',启动 Codex 处理会话 ' + s.sessionId.slice(0, 8) + suffix + (copied ? ' (命令已复制)' : ''))
       : (copied ? '打开终端失败,命令已复制到剪贴板,请手动粘贴执行' : '打开终端失败');
   }
 
@@ -759,8 +900,8 @@ class App {
 
     const aliveCount = this.all.filter((s) => s.alive).length;
     const abnCount = this.all.filter((s) => s.abnormal).length;
-    const left = ' Claude 会话';
-    const right = `共 ${this.view.length} 个 · ${aliveCount} 运行` + (abnCount ? ` · ${abnCount} 异常` : '') + ' ';
+    const left = ' Codex 会话';
+    const right = `共 ${this.view.length} 个 · ${aliveCount} 活跃` + (abnCount ? ` · ${abnCount} 异常` : '') + ' ';
     let bar = left + ' '.repeat(Math.max(1, cols - strW(left) - strW(right))) + right;
     lines.push(C.inv(padEnd(truncEnd(bar, cols), cols)));
 
@@ -785,7 +926,7 @@ class App {
 
     if (this.view.length === 0) {
       const msg = this.missing ? '会话目录不存在: ' + this.dir
-        : this.search ? '没有匹配过滤条件的会话。' : '当前没有正在运行的会话。';
+        : this.search ? '没有匹配过滤条件的会话。' : '当前没有 Codex 会话。';
       for (let i = 0; i < listHeight; i++) lines.push(i === 0 ? '  ' + C.dim(msg) : '');
     } else {
       if (this.selected < this.offset) this.offset = this.selected;
@@ -813,7 +954,7 @@ class App {
       { t: ' ' },
       { t: (s.sessionId || '').slice(0, 8) || '—', w: 8, c: C.cyan },
       { t: ' ' },
-      { t: s.abnormal ? abnormalLabel(s.abnormalKind) : (s.status ? statusLabel(s.status) : '—'), w: 6, c: s.abnormal ? (s.abnormalKind === 'error' ? C.red : C.yellow) : (s.status === 'busy' ? C.yellow : (s.status ? null : C.dim)) },
+      { t: s.abnormal ? abnormalLabel(s.abnormalKind) : (s.status ? statusLabel(s.status) : '—'), w: 6, c: s.abnormal ? (s.abnormalKind === 'error' ? C.red : C.yellow) : (s.status === 'active' ? C.green : (s.status ? null : C.dim)) },
       { t: ' ' },
       { t: relTime(s.updatedAt), w: 10, c: C.dim },
       { t: ' ' },
@@ -830,7 +971,7 @@ class App {
     if (!s) { lines.push(''); lines.push('  ' + C.dim('(未选中会话)')); return; }
 
     const pidVal = s.pid == null ? '—'
-      : s.pid + (s.alive ? C.green('  ● 运行中') : C.gray('  ○ 已退出'));
+      : s.pid + (s.alive ? C.green('  ● 活跃') : C.gray('  ○ 历史'));
     const fields = [
       ['名字', s.name || C.dim('(无)')],
       ['会话 ID', s.sessionId || C.dim('—')],
@@ -877,25 +1018,21 @@ class App {
     if (!f) return 'esc 取消';
     switch (f.step) {
       case 'confirm':   return 'y 确认接管 · 其它键取消';
-      case 'skipPerm':  return 'y 开启 · n/enter 默认否 · esc 取消';
-      case 'askName':   return 'y 命名 · n/enter 默认否 · esc 取消';
-      case 'inputName': return '输入名字 · enter 确定 · esc 取消';
+      case 'bypass':    return 'y 开启 · n/enter 默认否 · esc 取消';
+      case 'search':    return 'y 开启搜索 · n/enter 默认否 · esc 取消';
     }
     return 'esc 取消';
   }
 
-  // 接管向导: 底部消息行(随步骤显示问题或名字输入框)。
+  // 接管向导: 底部消息行(随步骤显示问题)。
   renderResumeMsg(cols) {
     const C = this.C;
     const f = this.resume;
     const id = (f.s.sessionId || '').slice(0, 8);
-    if (f.step === 'inputName') {
-      return C.bold(' 会话名字(--name): ') + truncEnd(f.name, Math.max(1, cols - 20)) + '▏';
-    }
     let q;
-    if (f.step === 'confirm') q = `在 ${f.where} 打开终端,启动 Claude 处理卡住的会话 ${id}?`;
-    else if (f.step === 'skipPerm') q = '是否开启 --dangerously-skip-permissions(跳过权限确认)?';
-    else q = '是否给新会话命名(--name)?';
+    if (f.step === 'confirm') q = `在 ${f.where} 打开${process.platform === 'darwin' ? ' iTerm2' : '终端'},启动 Codex 处理卡住的会话 ${id}?`;
+    else if (f.step === 'bypass') q = '是否开启 --dangerously-bypass-approvals-and-sandbox?';
+    else q = '是否开启 --search?';
     return C.yellow(truncEnd(' ' + q + ' (y/N)', cols));
   }
 
@@ -934,12 +1071,12 @@ class App {
  * ================================================================== */
 
 function help() {
-  process.stdout.write(`claude-rescue ${VERSION} — 查看并接管 Claude Code 会话
+  process.stdout.write(`codex-rescue ${VERSION} — 查看并接管 Codex 会话
 
 用法
-  claude-rescue               启动交互式界面(在终端里默认如此)
-  claude-rescue --list        打印纯文本表格后退出
-  claude-rescue --json        输出 JSON 后退出
+  codex-rescue               启动交互式界面(在终端里默认如此)
+  codex-rescue --list        打印纯文本表格后退出
+  codex-rescue --json        输出 JSON 后退出
 
 选项
   -l, --list         非交互的表格输出
@@ -950,15 +1087,15 @@ function help() {
   -v, --version      显示版本
 
 会话目录(自动定位)
-  $CLAUDE_CONFIG_DIR/sessions   若设置了 CLAUDE_CONFIG_DIR
-  ~/.claude/sessions            否则
+  $CODEX_HOME/sessions          若设置了 CODEX_HOME
+  ~/.codex/sessions             否则
   (~ 在 Windows 上是 %USERPROFILE%,在 macOS/Linux 上是 $HOME)
   当前: ${getSessionsDir()}
-  注意: 该目录只包含正在运行的会话,退出即清除。
+  注意: Codex 会保留历史会话,本工具会标出疑似活跃会话。
 
 界面快捷键
   ↑/↓ 或 j/k   移动           enter   详情
-  PgUp/PgDn    翻页           o       接管(开终端启动新会话,可选跳过权限/命名)
+  PgUp/PgDn    翻页           o       接管(开 iTerm2/终端启动新会话,可选绕过审批/搜索)
   Home/End     跳到首/末      a       开关自动刷新
   /            过滤           g       立即刷新一次
   s            切换排序       y       (详情页)复制 sessionId
@@ -973,7 +1110,7 @@ function main() {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--help' || a === '-h') { help(); return; }
-    else if (a === '--version' || a === '-v') { process.stdout.write('claude-rescue ' + VERSION + '\n'); return; }
+    else if (a === '--version' || a === '-v') { process.stdout.write('codex-rescue ' + VERSION + '\n'); return; }
     else if (a === '--json') opts.json = true;
     else if (a === '--list' || a === '-l' || a === '--plain') opts.list = true;
     else if (a === '--no-color') opts.color = false;
@@ -992,7 +1129,7 @@ function main() {
     annotateSessions(sessions, dir);
     if (missing && !opts.json) {
       process.stderr.write(`会话目录不存在: ${dir}\n` +
-        `(请先运行一次 Claude Code,或设置 CLAUDE_CONFIG_DIR。)\n`);
+        `(请先运行一次 Codex,或设置 CODEX_HOME。)\n`);
     }
     printPlain(sortSessions(sessions, 'recent'), { json: opts.json, color, dir });
     return;
@@ -1004,9 +1141,9 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
-  VERSION, expandHome, getConfigDir, getSessionsDir, isAlive,
+  VERSION, expandHome, getConfigDir, getSessionsDir,
   loadSessions, sortSessions, relTime, sortLabel, statusLabel,
-  findTranscript, detectAbnormal, annotateSessions, abnormalLabel,
-  resumePrompt, humanResumeCommand, buildResumeCommand,
+  detectAbnormal, annotateSessions, abnormalLabel,
+  resumePrompt, getCodexCommand, configDirFromSessionsDir, humanResumeCommand, buildResumeCommand,
   parseKey, tokenizeKeys, App,
 };

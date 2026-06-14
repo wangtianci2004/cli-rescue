@@ -1,18 +1,20 @@
 {
-  "name": "claude-rescue",
+  "name": "cli-rescue",
   "version": "1.0.0",
-  "description": "Live cross-platform TUI to watch running Claude Code sessions, flag the stuck ones, and take them over to rescue them. Zero dependencies.",
+  "description": "Live zero-dependency TUI to watch and rescue Claude Code or Codex sessions.",
   "bin": {
-    "claude-rescue": "sessions.js"
+    "claude-rescue": "claude-sessions.js",
+    "codex-rescue": "codex-sessions.js"
   },
-  "main": "sessions.js",
+  "main": "claude-sessions.js",
   "type": "commonjs",
   "scripts": {
-    "start": "node sessions.js"
+    "start": "node claude-sessions.js"
   },
   "keywords": [
     "claude",
     "claude-code",
+    "codex",
     "sessions",
     "rescue",
     "monitor",
@@ -24,7 +26,8 @@
   },
   "license": "MIT",
   "files": [
-    "sessions.js",
+    "claude-sessions.js",
+    "codex-sessions.js",
     "README.md"
   ]
 }

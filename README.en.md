@@ -1,14 +1,21 @@
-# claude-rescue
+# cli-rescue
 
 [简体中文](README.md) | English
 
-A **zero-dependency** terminal tool that **watches** your running **Claude Code** sessions in real time, flags the stuck ones, and **takes them over to rescue them** with one keypress. Behaves identically on **macOS / Windows / Linux**.
+A **zero-dependency** terminal toolkit that **watches** your running **Claude Code** or **Codex** sessions in real time, flags the stuck ones, and **takes them over to rescue them** with one keypress. Behavior is kept as consistent as possible across **macOS / Windows / Linux**.
 
-Every running Claude Code session writes a small JSON file at `~/.claude/sessions/<pid>.json`. This tool reads that directory and presents an interactive UI (TUI) listing each session's **sessionId, name, directory, status, and last-activity time**, **auto-refreshing every few seconds** so you can see at a glance which sessions are running and which are busy or idle.
+It provides two entry points:
+
+- `claude-rescue`: for **Claude Code**, reading `~/.claude/sessions/<pid>.json`
+- `codex-rescue`: for **Codex**, reading `~/.codex/sessions/YYYY/MM/DD/*.jsonl`
+
+The tool presents an interactive UI (TUI) listing each session's **sessionId, name, directory, status, and last-activity time**, **auto-refreshing every few seconds** so you can see at a glance which sessions are active and which may be stuck.
 
 > ⚠️ This directory only contains **running** sessions — the moment a session exits, its file is removed. So this tool is a real-time viewer of your **currently active** sessions.
 >
 > The tool is **read-only**: it only reads session files; it never modifies or deletes anything, so you can safely leave it open all the time.
+
+> Note: the live-only cleanup behavior above mainly applies to Claude Code. Codex keeps historical jsonl files, so `codex-rescue` shows recent historical sessions and marks likely-active sessions on a best-effort basis.
 
 > ℹ️ The TUI itself is in **Simplified Chinese** (as shown below). The status words and the takeover prompt are Chinese; this README explains them in English.
 
@@ -38,17 +45,25 @@ So this tool focuses on one thing — **watching**.
 ## Run
 
 ```bash
-node sessions.js
+node claude-sessions.js
 ```
 
 > Tip: run it in a **separate terminal window** (not inside a Claude session), so it can own the terminal display and you can see every active session, including that one.
 
-Or install it as a global `claude-rescue` command (a correct launcher is generated on every OS — a `.cmd` on Windows):
+Or install the global commands (a correct launcher is generated on every OS — a `.cmd` on Windows):
 
 ```bash
 npm install -g .
 claude-rescue
 ```
+
+Use the Codex variant with:
+
+```bash
+codex-rescue
+```
+
+`codex-rescue` reads `~/.codex/sessions/**/*.jsonl`, starts a fresh `codex` in iTerm2/a terminal when taking over, and explicitly carries the current `CODEX_HOME`.
 
 ## Where it looks for sessions
 
@@ -59,7 +74,14 @@ The sessions directory is located automatically, with identical logic on every O
 | `CLAUDE_CONFIG_DIR` env var is set | `$CLAUDE_CONFIG_DIR/sessions` |
 | Otherwise (default) | `~/.claude/sessions` |
 
-`~` is your home directory — on **Windows** that's **`%USERPROFILE%\.claude\sessions`** (e.g. `C:\Users\you\.claude\sessions`), and on **macOS/Linux** it's **`$HOME/.claude/sessions`**. To point at another directory temporarily, use `--dir <path>`.
+The Codex variant reads:
+
+| Condition | Directory |
+| --- | --- |
+| `CODEX_HOME` env var is set | `$CODEX_HOME/sessions` |
+| Otherwise (default) | `~/.codex/sessions` |
+
+`~` is your home directory — on **Windows** that's **`%USERPROFILE%`**, and on **macOS/Linux** it's **`$HOME`**. To point at another directory temporarily, use `--dir <path>`.
 
 ## Auto-refresh
 
@@ -97,15 +119,15 @@ In the list or detail view, press **`o`** on the selected session to enter a sho
 
 After the wizard, the tool will:
 
-- Open a new terminal in the session's **directory** (cwd) (macOS = Terminal, Windows = PowerShell);
-- Run `claude [--dangerously-skip-permissions] [--name <name>] '<instruction>'` — starting a **brand-new** Claude session (**without `--resume`**); the switches you chose are appended after `claude`, before the instruction;
+- Open a new terminal in the session's **directory** (cwd) (macOS = iTerm2, Windows = PowerShell);
+- Use the `claude` resolved from the current environment, explicitly pass the `CLAUDE_CONFIG_DIR` that owns the current sessions directory, and run `claude [--dangerously-skip-permissions] [--name <name>] '<instruction>'` — starting a **brand-new** Claude session (**without `--resume`**); the switches you chose are appended after `claude`, before the instruction;
 - The instruction is (in Chinese): **「sessionId为xxx的任务卡住了，你帮我看看任务进度现在到哪里了，下一步我该做什么，请你继续执行任务。」** — *"The task with sessionId xxx is stuck. Check where its progress stands, tell me what to do next, and continue the task."* (where `xxx` is the stuck session's sessionId).
 
 This way a fresh Claude starts in the same project directory, is told which sessionId got stuck, and inspects that session's progress, decides the next step, and continues — typically to rescue a session flagged as abnormal. Because the new session starts with an (almost) empty context, its requests are small and don't hit the same rate-limit / timeout loop that kept the old, long-context session retrying.
 
 - Press **`esc`** at any wizard step to cancel the whole flow;
-- The command (with your chosen switches) is also **copied to the clipboard**, so if the terminal didn't open you can paste and run it manually;
-- macOS uses Terminal.app (via `osascript`); Windows uses PowerShell (`start powershell`); other systems try a generic terminal.
+- The command (with the working directory, current Claude config directory, and your chosen switches) is also **copied to the clipboard**, so if the terminal didn't open you can paste and run it manually;
+- macOS uses iTerm2 (via `osascript`); Windows uses PowerShell (`start powershell`); other systems try a generic terminal.
 
 ## Keyboard shortcuts
 
@@ -128,9 +150,10 @@ This way a fresh Claude starts in the same project directory, is told which sess
 When the output isn't a terminal, or you pass arguments, it prints the result and exits instead of opening the UI:
 
 ```bash
-node sessions.js --list      # aligned plain-text table (Chinese labels)
-node sessions.js --json      # JSON array with English field names, for scripts
-node sessions.js --json | jq -r '.[] | select(.alive) | .sessionId'
+node claude-sessions.js --list      # Claude Code: aligned plain-text table (Chinese labels)
+node claude-sessions.js --json      # Claude Code: JSON array for scripts
+node codex-sessions.js --json       # Codex: JSON array for scripts
+claude-rescue --json | jq -r '.[] | select(.alive) | .sessionId'
 ```
 
 ### Options

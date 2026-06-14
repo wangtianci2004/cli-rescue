@@ -1,14 +1,21 @@
-# claude-rescue
+# cli-rescue
 
 简体中文 | [English](README.en.md)
 
-一个**零依赖**的终端工具，实时**监视**你正在运行的 **Claude Code** 会话，标记出卡住的那些，并能一键**接管它们进行救援**。在 **macOS / Windows / Linux** 上行为完全一致。
+一个**零依赖**的终端工具集，实时**监视**你正在运行的 **Claude Code** 或 **Codex** 会话，标记出卡住的那些，并能一键**接管它们进行救援**。在 **macOS / Windows / Linux** 上行为尽量保持一致。
 
-每个正在运行的 Claude Code 会话都会在 `~/.claude/sessions/<pid>.json` 写入一个小的 JSON 文件。本工具读取该目录，以交互式界面（TUI）列出每个会话的 **sessionId、名字、目录、状态和最近活动时间**，并**每隔几秒自动刷新**，让你一眼就能看出哪些会话在运行、哪些忙碌或空闲。
+它提供两个入口：
+
+- `claude-rescue`：面向 **Claude Code**，读取 `~/.claude/sessions/<pid>.json`
+- `codex-rescue`：面向 **Codex**，读取 `~/.codex/sessions/YYYY/MM/DD/*.jsonl`
+
+工具会以交互式界面（TUI）列出每个会话的 **sessionId、名字、目录、状态和最近活动时间**，并**每隔几秒自动刷新**，让你一眼看出哪些会话活跃、哪些可能卡住。
 
 > ⚠️ 该目录只包含**正在运行**的会话——会话一旦退出，其文件就会被移除。所以本工具是你**当前活跃**会话的实时查看器。
 >
 > 本工具是**只读**的：它只读取会话文件，从不修改或删除任何东西，所以你可以放心一直开着它。
+
+> 注：上面的实时清理规则主要针对 Claude Code；Codex 会保留历史 jsonl，因此 `codex-rescue` 会展示最近历史会话，并尽力标出疑似活跃会话。
 
 ```
  Claude 会话                                              共 3 个 · 3 个运行中
@@ -36,17 +43,25 @@
 ## 运行
 
 ```bash
-node sessions.js
+node claude-sessions.js
 ```
 
 > 提示：在一个**单独的终端窗口**里运行它（不要在 Claude 会话内部运行），这样它能独占终端显示，你也能看到每个活跃会话，包括那一个。
 
-或者把它安装成全局的 `claude-rescue` 命令（每个操作系统都会生成正确的启动器——Windows 上是 `.cmd`）：
+或者把它安装成全局命令（每个操作系统都会生成正确的启动器——Windows 上是 `.cmd`）：
 
 ```bash
 npm install -g .
 claude-rescue
 ```
+
+Codex 版本使用：
+
+```bash
+codex-rescue
+```
+
+`codex-rescue` 会读取 `~/.codex/sessions/**/*.jsonl`，接管时在 iTerm2/终端中启动新的 `codex`，并显式带上当前 `CODEX_HOME`。
 
 ## 它在哪里查找会话
 
@@ -57,7 +72,14 @@ claude-rescue
 | 设置了 `CLAUDE_CONFIG_DIR` 环境变量 | `$CLAUDE_CONFIG_DIR/sessions` |
 | 否则（默认） | `~/.claude/sessions` |
 
-`~` 是你的主目录——在 **Windows** 上是 **`%USERPROFILE%\.claude\sessions`**（例如 `C:\Users\you\.claude\sessions`），在 **macOS/Linux** 上是 **`$HOME/.claude/sessions`**。要临时指向另一个目录，用 `--dir <路径>`。
+Codex 版本对应读取：
+
+| 条件 | 目录 |
+| --- | --- |
+| 设置了 `CODEX_HOME` 环境变量 | `$CODEX_HOME/sessions` |
+| 否则（默认） | `~/.codex/sessions` |
+
+`~` 是你的主目录——在 **Windows** 上是 **`%USERPROFILE%`**，在 **macOS/Linux** 上是 **`$HOME`**。要临时指向另一个目录，用 `--dir <路径>`。
 
 ## 自动刷新
 
@@ -95,15 +117,15 @@ claude-rescue
 
 向导完成后，本工具会：
 
-- 在会话的**目录**（cwd）里打开一个新终端（macOS = Terminal，Windows = PowerShell）；
-- 运行 `claude [--dangerously-skip-permissions] [--name <名字>] '<指令>'`——启动一个**全新的** Claude 会话（**不带 `--resume`**）；你选择的开关会追加在 `claude` 之后、指令之前；
+- 在会话的**目录**（cwd）里打开一个新终端（macOS = iTerm2，Windows = PowerShell）；
+- 使用当前环境里解析到的 `claude`，并显式带上当前会话目录对应的 `CLAUDE_CONFIG_DIR`，运行 `claude [--dangerously-skip-permissions] [--name <名字>] '<指令>'`——启动一个**全新的** Claude 会话（**不带 `--resume`**）；你选择的开关会追加在 `claude` 之后、指令之前；
 - 指令是：**「sessionId为xxx的任务卡住了，你帮我看看任务进度现在到哪里了，下一步我该做什么，请你继续执行任务。」**（其中 `xxx` 是卡住会话的 sessionId）。
 
 这样一个全新的 Claude 会在同一个项目目录里启动，被告知哪个 sessionId 卡住了，然后去检查那个会话的进度、决定下一步并继续执行——通常用来救援一个被标记为异常的会话。由于新会话以（几乎）空的上下文开始，它的请求很小，不会陷入让旧的、长上下文会话不断重试的那种限流 / 超时循环。
 
 - 在向导的任何一步按 **`esc`** 都可取消整个流程；
-- 命令（连同你选择的开关）也会**复制到剪贴板**，万一终端没打开，你可以手动粘贴运行；
-- macOS 用 Terminal.app（通过 `osascript`）；Windows 用 PowerShell（`start powershell`）；其他系统尝试通用终端。
+- 命令（连同工作目录、当前 Claude 配置目录和你选择的开关）也会**复制到剪贴板**，万一终端没打开，你可以手动粘贴运行；
+- macOS 用 iTerm2（通过 `osascript`）；Windows 用 PowerShell（`start powershell`）；其他系统尝试通用终端。
 
 ## 键盘快捷键
 
@@ -126,9 +148,10 @@ claude-rescue
 当输出不是终端，或你传入参数时，它会打印结果并退出，而不是打开 UI：
 
 ```bash
-node sessions.js --list      # 对齐的纯文本表格（中文标签）
-node sessions.js --json      # JSON 数组，英文字段名，供脚本使用
-node sessions.js --json | jq -r '.[] | select(.alive) | .sessionId'
+node claude-sessions.js --list      # Claude Code：对齐的纯文本表格（中文标签）
+node claude-sessions.js --json      # Claude Code：JSON 数组，供脚本使用
+node codex-sessions.js --json       # Codex：JSON 数组，供脚本使用
+claude-rescue --json | jq -r '.[] | select(.alive) | .sessionId'
 ```
 
 ### 选项
