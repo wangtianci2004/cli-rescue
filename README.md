@@ -172,7 +172,7 @@ claude-rescue --json | jq -r '.[] | select(.alive) | .sessionId'
 
 ## 致谢
 
-本项目在 [LINUX DO](https://linux.do) 社区分享与讨论，感谢社区与各位佬友。
+本项目基于 [claude-rescue](https://github.com/XCrag/claude-rescue) 重构，扩展至了 codex cli，并增加更多功能，感谢 XCrag！
 
 ## 许可证
 
